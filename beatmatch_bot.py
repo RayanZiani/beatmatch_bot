@@ -40,6 +40,12 @@ INIT_READ_TRIES = 6   # max packets to read looking for init
 ACK_READ_TRIES  = 3   # max packets to read looking for vote ack
 
 
+class BeatmatchJoinError(RuntimeError):
+    def __init__(self, message: str, *, permanent_ban: bool = False):
+        super().__init__(message)
+        self.permanent_ban = permanent_ban
+
+
 def _mask_bearer(token_value: str) -> str:
     if not token_value:
         return token_value
@@ -164,6 +170,20 @@ def polling_t_value() -> str:
     return f"{int(time.time() * 1000):x}{random.randint(0, 9999):04d}"
 
 
+def _extract_error_message(response: requests.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text.strip() or f"HTTP {response.status_code}"
+
+    if isinstance(payload, dict):
+        message = payload.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+
+    return json.dumps(payload, ensure_ascii=True)
+
+
 def join_moodtracker(session: requests.Session, dj_url: str, pseudo: str, print_requests: bool) -> str:
     url = f"{BASE_HTTP}{JOIN_PATH.format(dj_url=dj_url)}"
     headers = {
@@ -181,7 +201,15 @@ def join_moodtracker(session: requests.Session, dj_url: str, pseudo: str, print_
     response = session.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
     if print_requests:
         _log_http_response(response)
-    response.raise_for_status()
+
+    if response.status_code >= 400:
+        detail = _extract_error_message(response)
+        permanent_ban = response.status_code == 403 and "permanently banned" in detail.lower()
+        raise BeatmatchJoinError(
+            f"Join refuse par le serveur ({response.status_code}): {detail}",
+            permanent_ban=permanent_ban,
+        )
+
     data = response.json()
 
     token = data.get("accessToken")
@@ -338,18 +366,25 @@ def main() -> None:
     args = parse_args()
     all_sids = []
 
-    for i in range(1, args.count + 1):
-        sid = run_once(
-            dj_url=args.dj_url,
-            pseudo_prefix=args.pseudo_prefix,
-            element_id=args.element_id,
-            attempt=i,
-            print_requests=args.print_requests,
-        )
-        all_sids.append(sid)
+    try:
+        for i in range(1, args.count + 1):
+            sid = run_once(
+                dj_url=args.dj_url,
+                pseudo_prefix=args.pseudo_prefix,
+                element_id=args.element_id,
+                attempt=i,
+                print_requests=args.print_requests,
+            )
+            all_sids.append(sid)
 
-        if i < args.count and args.delay > 0:
-            time.sleep(args.delay)
+            if i < args.count and args.delay > 0:
+                time.sleep(args.delay)
+    except BeatmatchJoinError as exc:
+        if exc.permanent_ban:
+            logger.error("Execution stoppee: %s", exc)
+        else:
+            logger.error("Echec de join: %s", exc)
+        raise SystemExit(1) from None
 
     logger.info("Sessions terminees. sids obtenus: %s", all_sids)
 
