@@ -38,19 +38,78 @@ python beatmatch_bot.py --element-id <UUID> [options]
 | `--pseudo-prefix` | `pseudo` | Prefix for the randomly generated username |
 | `--count` | `1` | Number of independent sessions to run |
 | `--delay` | `0.5` | Delay in seconds between sessions |
+| `--proxies-file` | — | Path to a text file with one proxy per line |
+| `--proxies` | — | Comma-separated list of proxies inline |
+| `--rate-limit` | `3` | Max joins per minute on the same IP (auto-throttle, ignored when proxies are used) |
 | `--no-print-requests` | — | Suppress HTTP/WebSocket request logs |
 
-### Examples
+---
+
+## Rate limiting & anti-ban
+
+The server bans an IP **permanently from a moodtracker session** after **3 join attempts in 1 minute**.
+
+Two strategies are available:
+
+### Option A — Proxy rotation (fast, no waiting)
+
+Proxies are cycled in round-robin: vote 1 → proxy 1, vote 2 → proxy 2, etc.
+You need at least `ceil(count / 3)` distinct IPs to never hit the limit.
+
+**From a file** (one proxy per line, `#` lines are ignored):
+
+```
+# proxies.txt
+http://1.2.3.4:8080
+http://5.6.7.8:3128
+socks5://user:pass@9.10.11.12:1080
+```
 
 ```bash
-# Single vote on any DJ page
+python beatmatch_bot.py --element-id <UUID> --count 40 --proxies-file proxies.txt
+```
+
+**Inline:**
+
+```bash
+python beatmatch_bot.py --element-id <UUID> --count 40 \
+  --proxies "http://1.2.3.4:8080,http://5.6.7.8:3128"
+```
+
+Supported schemes: `http://`, `https://`, `socks4://`, `socks5://` (SOCKS requires `pip install requests[socks]`).
+
+### Option B — Auto-throttle on a single IP (no proxies needed, slower)
+
+When no proxies are provided, the bot enforces a **sliding-window rate limit** before each join.
+It tracks the timestamps of the last N votes (N = `--rate-limit`, default `3`) and sleeps automatically if the window is full.
+
+```bash
+# 40 votes, 3/min auto-throttle — takes ~13 minutes, zero bans
+python beatmatch_bot.py --element-id <UUID> --count 40
+```
+
+To be more conservative (e.g. if the server ever tightens the limit):
+
+```bash
+python beatmatch_bot.py --element-id <UUID> --count 40 --rate-limit 2
+```
+
+---
+
+## Examples
+
+```bash
+# Single vote
 python beatmatch_bot.py --dj-url My_DJ_Slug --element-id <UUID>
 
 # 10 votes, quiet output
 python beatmatch_bot.py --dj-url My_DJ_Slug --element-id <UUID> --count 10 --no-print-requests
 
-# 50 votes with a 1s delay between each session
-python beatmatch_bot.py --dj-url My_DJ_Slug --element-id <UUID> --count 50 --delay 1
+# 40 votes via proxy rotation
+python beatmatch_bot.py --element-id <UUID> --count 40 --proxies-file proxies.txt
+
+# 40 votes, single IP, auto-throttled at 3/min
+python beatmatch_bot.py --element-id <UUID> --count 40
 ```
 
 > **Note:** `--dj-url` is the slug from the beatmatch.fr URL.
