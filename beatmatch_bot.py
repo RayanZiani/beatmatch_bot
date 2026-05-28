@@ -1,5 +1,6 @@
 import argparse
 import base64
+import collections
 import json
 import logging
 import random
@@ -331,11 +332,17 @@ def connect_ws_and_vote(token: str, sid: str, element_id: str, user_id: str, pri
         ws.close()
 
 
-def run_once(dj_url: str, pseudo_prefix: str, element_id: str, attempt: int, print_requests: bool) -> str:
+def run_once(dj_url: str, pseudo_prefix: str, element_id: str, attempt: int, print_requests: bool, proxy: str | None = None) -> str:
     pseudo = random_pseudo(pseudo_prefix)
     logger.info("[%s] pseudo=%s", attempt, pseudo)
+    if proxy:
+        logger.info("[%s] proxy=%s", attempt, proxy)
+
+    proxies = {"http": proxy, "https": proxy} if proxy else None
 
     with requests.Session() as session:
+        if proxies:
+            session.proxies.update(proxies)
         token = join_moodtracker(session=session, dj_url=dj_url, pseudo=pseudo, print_requests=print_requests)
         claims = _decode_jwt_payload(token)
         user_id = claims.get("id", "") if isinstance(claims, dict) else ""
@@ -357,25 +364,66 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pseudo-prefix", default="pseudo", help="Prefixe du pseudo aleatoire")
     parser.add_argument("--count", type=int, default=1, help="Nombre de sessions a lancer")
     parser.add_argument("--delay", type=float, default=0.5, help="Delai entre 2 sessions")
+    parser.add_argument("--proxies-file", default=None, help="Fichier texte contenant un proxy par ligne (ex: http://host:port ou socks5://user:pass@host:port)")
+    parser.add_argument("--proxies", default=None, help="Liste de proxies separes par des virgules (ex: http://1.2.3.4:8080,http://5.6.7.8:8080)")
+    parser.add_argument("--rate-limit", type=int, default=3, help="Nombre max de joins par minute sur la meme IP (defaut: 3, desactive si proxies fournis)")
     parser.add_argument("--print-requests", action="store_true", default=True, help="Affiche les requetes HTTP/WS")
     parser.add_argument("--no-print-requests", action="store_false", dest="print_requests", help="Desactive l'affichage des requetes")
     return parser.parse_args()
 
 
+def _load_proxies(args: argparse.Namespace) -> list[str]:
+    proxies: list[str] = []
+    if args.proxies_file:
+        try:
+            with open(args.proxies_file, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        proxies.append(line)
+        except OSError as exc:
+            logger.error("Impossible de lire le fichier de proxies: %s", exc)
+            raise SystemExit(1) from None
+    if args.proxies:
+        for p in args.proxies.split(","):
+            p = p.strip()
+            if p:
+                proxies.append(p)
+    if proxies:
+        logger.info("Proxies charges: %d", len(proxies))
+    return proxies
+
+
 def main() -> None:
     args = parse_args()
+    proxy_list = _load_proxies(args)
     all_sids = []
+    # Sliding-window timestamps used for IP-based rate limiting (no proxies)
+    join_timestamps: collections.deque[float] = collections.deque(maxlen=args.rate_limit)
 
     try:
         for i in range(1, args.count + 1):
+            proxy = proxy_list[(i - 1) % len(proxy_list)] if proxy_list else None
+
+            if not proxy_list and args.rate_limit > 0:
+                if len(join_timestamps) == args.rate_limit:
+                    elapsed = time.time() - join_timestamps[0]
+                    if elapsed < 60.0:
+                        wait = 60.0 - elapsed + 0.5  # 0.5s safety margin
+                        logger.info("Rate limit atteint (%d/min), attente %.1fs avant vote [%d]", args.rate_limit, wait, i)
+                        time.sleep(wait)
+
             sid = run_once(
                 dj_url=args.dj_url,
                 pseudo_prefix=args.pseudo_prefix,
                 element_id=args.element_id,
                 attempt=i,
                 print_requests=args.print_requests,
+                proxy=proxy,
             )
             all_sids.append(sid)
+            if not proxy_list:
+                join_timestamps.append(time.time())
 
             if i < args.count and args.delay > 0:
                 time.sleep(args.delay)
